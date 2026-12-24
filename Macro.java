@@ -7,6 +7,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.GameOptions;
 import net.minecraft.client.option.KeyBinding;
+import net.minecraft.particle.ParticleTypes;
 import net.minecraft.text.Text;
 import port.repeating.mixin.KeyBindingAccessor;
 
@@ -14,70 +15,123 @@ import port.repeating.mixin.KeyBindingAccessor;
 public final class Macro {
     private enum Mode { IDLE, RECORDING, PLAYING }
 
+    private static final String TRIGGER = "trigger";
     /** How close you must be to the starting point to begin a replay or a new loop. */
     private static final double START_TOLERANCE = 0.7;
-    /** How far you may stray from the recorded path before the replay stops. */
-    private static final double DRIFT_LIMIT = 2.0;
     private static final int MAX_TICKS = 20 * 60 * 30;
-
-    private final List<Frame> frames = new ArrayList<>();
-    private Mode mode = Mode.IDLE;
-    private boolean loop;
-    private boolean awaitingSlot;
-    private int index;
-    private float lastHealth;
-    private ClientPlayerEntity owner;
 
     private final Settings settings;
     private final Storage storage;
-    /** What is being played: the main recording, or the second one after the trigger. */
+    private final Storage triggerStorage;
+
+    /** The selected recording. */
+    private final List<Frame> frames = new ArrayList<>();
+    /** What is being recorded right now. */
+    private final List<Frame> take = new ArrayList<>();
+    /** What is being played: the selected recording or the trigger recording. */
     private List<Frame> active = List.of();
-    private List<Frame> second = List.of();
+    private Mode mode = Mode.IDLE;
+    private boolean recordingTrigger;
     private boolean triggered;
-    private int overlapTicks;
-    /** Shifts the second recording so it starts wherever you are standing. */
+    private boolean awaitingSlot;
+    private int index;
+    private int touchTicks;
+    private int clock;
+    private int quietTicks;
+    private float lastHealth;
+    private ClientPlayerEntity owner;
+    /** Shifts the trigger recording so it starts wherever you are standing. */
     private double offsetX, offsetY, offsetZ;
 
-    public Macro(Settings settings, Storage storage) {
+    public Macro(Settings settings, Storage storage, Storage triggerStorage) {
         this.settings = settings;
         this.storage = storage;
+        this.triggerStorage = triggerStorage;
+        if (!settings.selected.isEmpty()) {
+            try {
+                frames.addAll(storage.load(settings.selected));
+            } catch (IOException | IllegalArgumentException e) {
+                settings.selected = "";
+            }
+        }
     }
 
-    public List<Frame> frames() {
-        return List.copyOf(frames);
+    public boolean recording() {
+        return mode == Mode.RECORDING;
     }
 
-    public void replaceFrames(MinecraftClient client, List<Frame> loaded) {
+    public boolean playing() {
+        return mode == Mode.PLAYING;
+    }
+
+    public int triggerTicks() {
+        try {
+            return triggerStorage.load(TRIGGER).size();
+        } catch (IOException | IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    public void deleteTrigger(MinecraftClient client) {
+        try {
+            triggerStorage.delete(TRIGGER);
+        } catch (IOException e) {
+            say(client, "Could not delete the trigger recording");
+        }
+    }
+
+    /** Makes a saved recording the current one. */
+    public boolean select(MinecraftClient client, String id) {
         stop(client, "Stopped");
-        frames.clear();
-        frames.addAll(loaded);
-        say(client, "Loaded " + seconds(frames.size()));
+        try {
+            List<Frame> loaded = storage.load(id);
+            frames.clear();
+            frames.addAll(loaded);
+            settings.selected = id;
+            settings.save();
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            say(client, "Could not load that recording");
+            return false;
+        }
     }
 
-    public int frameCount() {
-        return frames.size();
-    }
-
-    public boolean looping() {
-        return loop;
+    public void delete(MinecraftClient client, String id) {
+        try {
+            if (id.equals(settings.selected)) {
+                stop(client, "Stopped");
+                frames.clear();
+                settings.selected = "";
+                settings.save();
+            }
+            storage.delete(id);
+        } catch (IOException | IllegalArgumentException e) {
+            say(client, "Could not delete that recording");
+        }
     }
 
     public void toggleLoop(MinecraftClient client) {
-        loop = !loop;
-        say(client, "Looping " + (loop ? "on" : "off"));
+        settings.loop = !settings.loop;
+        settings.save();
+        say(client, "Repeat " + (settings.loop ? "on" : "off"));
     }
 
     public void toggleRecord(MinecraftClient client) {
         if (mode == Mode.RECORDING) {
-            stop(client, "Recorded " + seconds(frames.size()));
-            return;
+            stop(client, "Recording saved");
+        } else {
+            startRecording(client, false);
         }
+    }
+
+    public void startRecording(MinecraftClient client, boolean trigger) {
         stop(client, "Stopped");
         if (!ready(client)) return;
-        frames.clear();
+        take.clear();
+        recordingTrigger = trigger;
         owner = client.player;
         mode = Mode.RECORDING;
-        say(client, "Recording");
+        say(client, trigger ? "Recording the trigger. Press J to finish" : "Recording. Press J to finish");
     }
 
     public void togglePlay(MinecraftClient client) {
@@ -85,53 +139,59 @@ public final class Macro {
             stop(client, "Replay stopped");
             return;
         }
-        stop(client, "Recorded " + seconds(frames.size()));
+        stop(client, "Recording saved");
         if (!ready(client)) return;
         if (frames.isEmpty()) {
-            say(client, "Nothing recorded");
+            say(client, "Nothing to replay. Record or select something first");
             return;
         }
-        double distance = distanceTo(client.player, frames.get(0));
-        if (distance > START_TOLERANCE) {
-            Frame f = frames.get(0);
-            say(client, String.format("Go to the start first: %.1f %.1f %.1f (%.1f blocks away)", f.x(), f.y(), f.z(), distance));
+        Frame first = frames.get(0);
+        double away = distance(client.player, first.x(), first.y(), first.z());
+        if (away > START_TOLERANCE) {
+            say(client, String.format("Go to the start first: %.1f blocks away", away));
             return;
-        }
-        second = List.of();
-        if (settings.enabled) {
-            try {
-                second = storage.load(settings.recording);
-            } catch (IOException | IllegalArgumentException e) {
-                say(client, "Pick a second recording in the menu (U), or turn the trigger off");
-                return;
-            }
-            if (second.isEmpty()) {
-                say(client, "The second recording is empty");
-                return;
-            }
         }
         active = frames;
         triggered = false;
-        overlapTicks = 0;
+        touchTicks = 0;
         offsetX = offsetY = offsetZ = 0;
+        index = 0;
         owner = client.player;
         lastHealth = owner.getHealth();
-        index = 0;
         mode = Mode.PLAYING;
-        say(client, loop ? "Replaying (loop)" : "Replaying");
+        say(client, settings.loop ? "Replaying (repeat on)" : "Replaying");
     }
 
     public void stop(MinecraftClient client, String reason) {
         if (mode == Mode.IDLE) return;
-        if (mode == Mode.PLAYING) {
-            for (KeyBinding key : keys(client.options)) {
-                key.setPressed(false);
-                ((KeyBindingAccessor) key).repeating$setTimesPressed(0);
-            }
-        }
+        Mode was = mode;
         mode = Mode.IDLE;
         awaitingSlot = false;
+        if (was == Mode.PLAYING) release(client);
+        else if (!saveTake(client)) return;
         say(client, reason);
+    }
+
+    private boolean saveTake(MinecraftClient client) {
+        if (take.isEmpty()) {
+            say(client, "Nothing was recorded");
+            return false;
+        }
+        String author = client.getSession().getUsername();
+        try {
+            if (recordingTrigger) {
+                triggerStorage.save(TRIGGER, take, author);
+            } else {
+                settings.selected = storage.create(take, author);
+                settings.save();
+                frames.clear();
+                frames.addAll(take);
+            }
+            return true;
+        } catch (IOException e) {
+            say(client, "Could not save the recording: " + e.getMessage());
+            return false;
+        }
     }
 
     public void startTick(MinecraftClient client) {
@@ -150,12 +210,58 @@ public final class Macro {
         else play(client, player);
     }
 
-    /** Hotbar keys are handled during the tick, so the slot is read afterwards. */
+    /** Runs after the game tick: hotbar slot, status line and start marker. */
     public void endTick(MinecraftClient client) {
-        if (!awaitingSlot || client.player == null) return;
-        int last = frames.size() - 1;
-        frames.set(last, frames.get(last).withSlot(client.player.getInventory().getSelectedSlot()));
-        awaitingSlot = false;
+        ClientPlayerEntity player = client.player;
+        if (player == null) return;
+        if (awaitingSlot) {
+            int last = take.size() - 1;
+            take.set(last, take.get(last).withSlot(player.getInventory().getSelectedSlot()));
+            awaitingSlot = false;
+        }
+        clock++;
+        if (quietTicks > 0) quietTicks--;
+        if (settings.status && client.currentScreen == null && quietTicks == 0 && clock % 5 == 0) {
+            showStatus(client, player);
+        }
+        if (settings.marker && clock % 15 == 0) showMarker(client, player);
+    }
+
+    private void showStatus(MinecraftClient client, ClientPlayerEntity player) {
+        if (mode == Mode.RECORDING) {
+            actionbar(client, "Recording " + take.size() / 20 + " secs");
+        } else if (mode == Mode.PLAYING) {
+            actionbar(client, (triggered ? "Trigger " : "Replaying ") + index / 20 + "/" + active.size() / 20 + " secs");
+        } else if (!frames.isEmpty()) {
+            Frame first = frames.get(0);
+            double away = distance(player, first.x(), first.y(), first.z());
+            if (away > 64) return;
+            actionbar(client, away <= START_TOLERANCE ? "At the start: press K to replay"
+                    : String.format("Replay start: %.1f blocks away", away));
+        }
+    }
+
+    /** Glowing particles along the edges of the starting block. Only you can see them. */
+    private void showMarker(MinecraftClient client, ClientPlayerEntity player) {
+        List<Frame> source = mode == Mode.RECORDING ? (recordingTrigger ? List.of() : take) : frames;
+        if (client.world == null || source.isEmpty()) return;
+        Frame first = source.get(0);
+        double x = Math.floor(first.x()), y = first.y(), z = Math.floor(first.z());
+        if (distance(player, x, y, z) > 64) return;
+        for (int i = 0; i <= 4; i++) {
+            double t = i / 4.0;
+            for (int a = 0; a <= 1; a++) {
+                for (int b = 0; b <= 1; b++) {
+                    glow(client, x + t, y + a, z + b);
+                    glow(client, x + a, y + t, z + b);
+                    glow(client, x + a, y + b, z + t);
+                }
+            }
+        }
+    }
+
+    private static void glow(MinecraftClient client, double x, double y, double z) {
+        client.world.addParticleClient(ParticleTypes.END_ROD, x, y, z, 0, 0, 0);
     }
 
     private void record(MinecraftClient client, ClientPlayerEntity player) {
@@ -166,13 +272,10 @@ public final class Macro {
             if (keys[i].isPressed()) held |= 1 << i;
             clicks[i] = ((KeyBindingAccessor) keys[i]).repeating$getTimesPressed();
         }
-        frames.add(new Frame(held, clicks, player.getYaw(), player.getPitch(),
+        take.add(new Frame(held, clicks, player.getYaw(), player.getPitch(),
                 player.getInventory().getSelectedSlot(), player.getX(), player.getY(), player.getZ()));
         awaitingSlot = true;
-        if (frames.size() >= MAX_TICKS) {
-            endTick(client);
-            stop(client, "Recording stopped at 30 minutes");
-        }
+        if (take.size() >= MAX_TICKS) stop(client, "Recording stopped at 30 minutes");
     }
 
     private void play(MinecraftClient client, ClientPlayerEntity player) {
@@ -182,30 +285,31 @@ public final class Macro {
         }
         lastHealth = player.getHealth();
 
-        if (settings.enabled && !triggered && !second.isEmpty()) {
-            overlapTicks = overlapped(client, player) ? overlapTicks + 1 : 0;
-            if (overlapTicks >= Math.round(settings.seconds * 20)) switchToSecond(client, player);
+        if (settings.touchStop && !triggered) {
+            touchTicks = touching(client, player) ? touchTicks + 1 : 0;
+            if (touchTicks >= Math.round(settings.seconds * 20) && !onTouch(client, player)) return;
         }
 
         if (index >= active.size()) {
             if (triggered) {
-                stop(client, "Second recording finished");
+                stop(client, "Trigger recording finished");
                 return;
             }
-            if (!loop) {
+            if (!settings.loop) {
                 stop(client, "Replay finished");
                 return;
             }
-            if (distanceTo(player, active.get(0)) > START_TOLERANCE) {
-                stop(client, "Loop stopped: it did not end where it started");
+            Frame first = active.get(0);
+            if (distance(player, first.x(), first.y(), first.z()) > START_TOLERANCE) {
+                stop(client, "Repeat stopped: it did not end where it started");
                 return;
             }
             index = 0;
         }
 
         Frame frame = active.get(index);
-        if (distance(player, frame.x() + offsetX, frame.y() + offsetY, frame.z() + offsetZ) > DRIFT_LIMIT) {
-            stop(client, "Replay stopped: you are off the recorded path");
+        if (distance(player, frame.x() + offsetX, frame.y() + offsetY, frame.z() + offsetZ) > settings.deviation) {
+            stop(client, "Replay stopped: you left the recorded path");
             return;
         }
 
@@ -218,29 +322,45 @@ public final class Macro {
             keys[i].setPressed((frame.held() & (1 << i)) != 0);
             ((KeyBindingAccessor) keys[i]).repeating$setTimesPressed(frame.clicks()[i]);
         }
-
-        if (index % 20 == 0) say(client, "Replaying " + seconds(index) + " / " + seconds(active.size()));
         index++;
     }
 
-    private static boolean overlapped(MinecraftClient client, ClientPlayerEntity player) {
+    /** Returns true if playback carries on with the trigger recording. */
+    private boolean onTouch(MinecraftClient client, ClientPlayerEntity player) {
+        List<Frame> trigger = List.of();
+        if (settings.playTrigger) {
+            try {
+                trigger = triggerStorage.load(TRIGGER);
+            } catch (IOException | IllegalArgumentException e) {
+                trigger = List.of();
+            }
+        }
+        if (trigger.isEmpty()) {
+            stop(client, "Replay stopped: player contact");
+            return false;
+        }
+        release(client);
+        Frame first = trigger.get(0);
+        offsetX = player.getX() - first.x();
+        offsetY = player.getY() - first.y();
+        offsetZ = player.getZ() - first.z();
+        active = trigger;
+        index = 0;
+        triggered = true;
+        say(client, "Player contact: playing the trigger recording");
+        return true;
+    }
+
+    private static boolean touching(MinecraftClient client, ClientPlayerEntity player) {
         return client.world != null && client.world.getPlayers().stream().anyMatch(other ->
                 other != player && !other.isSpectator() && other.getBoundingBox().intersects(player.getBoundingBox()));
     }
 
-    private void switchToSecond(MinecraftClient client, ClientPlayerEntity player) {
+    private static void release(MinecraftClient client) {
         for (KeyBinding key : keys(client.options)) {
             key.setPressed(false);
             ((KeyBindingAccessor) key).repeating$setTimesPressed(0);
         }
-        Frame first = second.get(0);
-        offsetX = player.getX() - first.x();
-        offsetY = player.getY() - first.y();
-        offsetZ = player.getZ() - first.z();
-        active = second;
-        index = 0;
-        triggered = true;
-        say(client, "Player overlap: playing " + settings.recording);
     }
 
     private boolean ready(MinecraftClient client) {
@@ -262,10 +382,6 @@ public final class Macro {
         };
     }
 
-    private static double distanceTo(ClientPlayerEntity player, Frame frame) {
-        return distance(player, frame.x(), frame.y(), frame.z());
-    }
-
     private static double distance(ClientPlayerEntity player, double x, double y, double z) {
         double dx = player.getX() - x;
         double dy = player.getY() - y;
@@ -273,11 +389,13 @@ public final class Macro {
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
-    private static String seconds(int ticks) {
-        return (ticks / 20) + "s";
+    private static void actionbar(MinecraftClient client, String message) {
+        if (client.player != null) client.player.sendMessage(Text.literal(message), true);
     }
 
-    public static void say(MinecraftClient client, String message) {
-        if (client.player != null) client.player.sendMessage(Text.literal(message), true);
+    /** An event message, which the status line leaves on screen for a few seconds. */
+    private void say(MinecraftClient client, String message) {
+        quietTicks = 60;
+        actionbar(client, message);
     }
 }

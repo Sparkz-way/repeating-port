@@ -7,15 +7,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
-/** Options for the player overlap trigger. */
 public final class Settings {
-    public static final double MIN_SECONDS = 0.5;
-    public static final double MAX_SECONDS = 30;
+    public static final double MIN_SECONDS = 0.5, MAX_SECONDS = 30;
+    public static final double MIN_DEVIATION = 0.5, MAX_DEVIATION = 10;
 
     private final Path file;
-    public boolean enabled;
+    public boolean loop;
+    public boolean marker = true;
+    public boolean status = true;
+    public boolean touchStop;
+    public boolean playTrigger = true;
     public double seconds = 3;
-    public String recording = "";
+    public double deviation = 2;
+    public String selected = "";
 
     public Settings(Path file) {
         this.file = file;
@@ -23,23 +27,42 @@ public final class Settings {
         try (Reader in = Files.newBufferedReader(file)) {
             Properties p = new Properties();
             p.load(in);
-            enabled = Boolean.parseBoolean(p.getProperty("enabled"));
-            seconds = clamp(Double.parseDouble(p.getProperty("seconds", "3")));
-            recording = p.getProperty("recording", "");
+            loop = flag(p, "loop", loop);
+            marker = flag(p, "marker", marker);
+            status = flag(p, "status", status);
+            // "enabled" is the name used by version 2
+            touchStop = flag(p, "touchStop", flag(p, "enabled", false));
+            playTrigger = flag(p, "playTrigger", playTrigger);
+            seconds = seconds(Double.parseDouble(p.getProperty("seconds", "3")));
+            deviation = deviation(Double.parseDouble(p.getProperty("deviation", "2")));
+            selected = p.getProperty("selected", "");
         } catch (IOException | IllegalArgumentException e) {
-            enabled = false;
+            System.err.println("Could not read settings: " + e.getMessage());
         }
     }
 
-    public static double clamp(double value) {
+    private static boolean flag(Properties p, String key, boolean fallback) {
+        return Boolean.parseBoolean(p.getProperty(key, Boolean.toString(fallback)));
+    }
+
+    public static double seconds(double value) {
         return Math.max(MIN_SECONDS, Math.min(MAX_SECONDS, value));
+    }
+
+    public static double deviation(double value) {
+        return Math.max(MIN_DEVIATION, Math.min(MAX_DEVIATION, value));
     }
 
     public void save() {
         Properties p = new Properties();
-        p.setProperty("enabled", Boolean.toString(enabled));
+        p.setProperty("loop", Boolean.toString(loop));
+        p.setProperty("marker", Boolean.toString(marker));
+        p.setProperty("status", Boolean.toString(status));
+        p.setProperty("touchStop", Boolean.toString(touchStop));
+        p.setProperty("playTrigger", Boolean.toString(playTrigger));
         p.setProperty("seconds", Double.toString(seconds));
-        p.setProperty("recording", recording);
+        p.setProperty("deviation", Double.toString(deviation));
+        p.setProperty("selected", selected);
         try {
             Files.createDirectories(file.getParent());
             try (Writer out = Files.newBufferedWriter(file)) {
