@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "repeating-port",
+  "version": "${version}",
+  "name": "Repeating Mod (1.21.11 port)",
+  "description": "Records your inputs tick by tick and replays them. Unofficial rewrite of TheMixRay's Repeating Mod.",
+  "authors": ["TheMixRay (original)"],
+  "license": "CC0-1.0",
+  "environment": "client",
+  "entrypoints": { "client": ["port.repeating.RepeatingClient"] },
+  "mixins": ["repeating-port.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "fabric-api": "*",
+    "minecraft": "1.21.11",
+    "java": ">=21"
+  }
+}

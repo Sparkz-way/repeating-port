@@ -1,0 +1,7 @@
+{
+  "key.category.repeating-port.main": "Repeating Mod",
+  "key.repeating-port.record": "Start / stop recording",
+  "key.repeating-port.play": "Start / stop replay",
+  "key.repeating-port.loop": "Toggle looping",
+  "key.repeating-port.settings": "Open trigger settings"
+}
